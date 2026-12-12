@@ -1,10 +1,8 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 
 import '../models/product_model.dart';
-import '../services/catalog_service.dart';
-import '../services/cache_service.dart';
+import '../providers/catalog_provider.dart';
 import '../widgets/product_card.dart';
 import '../widgets/market_bottom_navigation.dart';
 import 'cart_screen.dart';
@@ -15,134 +13,48 @@ import '../widgets/category_card.dart';
 import 'product_detail_screen.dart';
 
 /// Catalog with stale-while-revalidate caching and pagination.
-class CatalogScreen extends StatefulWidget {
+class CatalogScreen extends StatelessWidget {
+  /// Creates a catalog with a cart scoped to this screen.
   const CatalogScreen({
     super.key,
     required this.profile,
     required this.onLogout,
   });
+
+  /// The signed-in user's profile.
   final Map<String, dynamic> profile;
+
+  /// Signs out the current user.
   final Future<void> Function() onLogout;
   @override
-  State<CatalogScreen> createState() => _CatalogScreenState();
+  Widget build(BuildContext context) {
+    return ChangeNotifierProvider(
+      create: (_) => CatalogProvider()..refresh(),
+      child: _CatalogView(profile: profile, onLogout: onLogout),
+    );
+  }
 }
 
-class _CatalogScreenState extends State<CatalogScreen> {
-  final service = CatalogService();
-  final cache = CacheService();
+class _CatalogView extends StatefulWidget {
+  const _CatalogView({required this.profile, required this.onLogout});
+
+  final Map<String, dynamic> profile;
+  final Future<void> Function() onLogout;
+
+  @override
+  State<_CatalogView> createState() => _CatalogScreenState();
+}
+
+class _CatalogScreenState extends State<_CatalogView> {
   final search = TextEditingController();
   final searchFocus = FocusNode();
-  Timer? debounce;
-  final cart = <ProductModel>[];
-  List<ProductModel> items = [];
-  List<String> categories = [];
-  String category = '', query = '', stamp = '';
-  bool loading = true, offline = false, failed = false, more = false;
-  int total = 0, generation = 0;
-  String? activeKey;
-  @override
-  void initState() {
-    super.initState();
-    load();
-    loadCategories();
-  }
-
-  /// Restores cached categories before requesting fresh data.
-  Future<void> loadCategories() async {
-    try {
-      final saved = await cache.read('catalog_categories');
-      final data = saved?['data'];
-      if (mounted && data is Map && data['categories'] is List) {
-        setState(
-          () => categories = (data['categories'] as List)
-              .whereType<String>()
-              .toList(),
-        );
-      }
-      final fresh = await service.categories();
-      if (mounted) {
-        setState(() => categories = fresh);
-      }
-      await cache.save('catalog_categories', {'categories': fresh});
-    } catch (_) {
-      // Keep cached categories when the network is unavailable.
-    }
-  }
+  int tab = 0;
 
   @override
   void dispose() {
-    debounce?.cancel();
     search.dispose();
     searchFocus.dispose();
     super.dispose();
-  }
-
-  Future<void> load({bool append = false}) async {
-    final request = ++generation;
-    final q = query, c = category;
-    final skip = append ? items.length : 0;
-    final key = 'catalog:$c:$q:$skip';
-    final filterKey = 'catalog:$c:$q';
-    final changed = activeKey != filterKey;
-    activeKey = filterKey;
-    setState(() {
-      loading = true;
-      failed = false;
-      offline = false;
-      if (!append && changed) {
-        items = [];
-        total = 0;
-        stamp = '';
-        more = false;
-      }
-    });
-    void apply(Map<String, dynamic> data) {
-      final products = (data['products'] as List)
-          .map(
-            (e) => ProductModel.fromJson(Map<String, dynamic>.from(e as Map)),
-          )
-          .toList();
-      items = [...items.take(skip), ...products];
-      total = data['total'] as int;
-      more = items.length < total;
-    }
-
-    try {
-      final saved = await cache.read(key);
-      if (!mounted || request != generation) return;
-      if (saved != null) {
-        try {
-          setState(() {
-            apply(Map<String, dynamic>.from(saved['data'] as Map));
-            stamp = saved['time'] as String;
-          });
-        } catch (_) {
-          // Ignore malformed cached catalog data and revalidate.
-        }
-      }
-      final fresh = await service.products(q, c, skip);
-      try {
-        await cache.save(key, fresh);
-      } catch (_) {
-        // A storage failure must not hide a successful network response.
-      }
-      if (!mounted || request != generation) return;
-      setState(() {
-        apply(fresh);
-        stamp = DateTime.now().toIso8601String();
-      });
-    } catch (_) {
-      if (mounted && request == generation) {
-        setState(() {
-          offline = items.isNotEmpty;
-          failed = items.isEmpty;
-        });
-      }
-    } finally {
-      if (mounted && request == generation) {
-        setState(() => loading = false);
-      }
-    }
   }
 
   void detail(ProductModel p) {
@@ -152,11 +64,13 @@ class _CatalogScreenState extends State<CatalogScreen> {
         builder: (ctx) => ProductDetailScreen(
           product: p,
           onCart: () {
+            if (!mounted) return;
             Navigator.pop(ctx);
             setState(() => tab = 1);
           },
           onAdd: (quantity) {
-            setState(() => cart.addAll(List.filled(quantity, p)));
+            if (!mounted || !ctx.mounted) return;
+            context.read<CatalogProvider>().addToCart(p, quantity: quantity);
             final messenger = ScaffoldMessenger.of(ctx);
             messenger.clearSnackBars();
             messenger.showSnackBar(
@@ -206,10 +120,14 @@ class _CatalogScreenState extends State<CatalogScreen> {
     );
   }
 
-  int tab = 0;
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final catalog = context.watch<CatalogProvider>();
+    final category = catalog.category;
+    final query = catalog.query;
+    final stamp = catalog.stamp;
+    final items = catalog.items;
     return Scaffold(
       body: IndexedStack(
         index: tab,
@@ -233,6 +151,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                             builder: (_) => ProfileScreen(
                               profile: widget.profile,
                               onLogout: () async {
+                                if (!mounted) return;
                                 Navigator.pop(context);
                                 await widget.onLogout();
                               },
@@ -255,14 +174,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                       hintText: 'Buscar productos',
                       prefixIcon: Icon(Icons.search),
                     ),
-                    onChanged: (v) {
-                      debounce?.cancel();
-                      debounce = Timer(const Duration(milliseconds: 450), () {
-                        query = v.trim();
-                        category = '';
-                        load();
-                      });
-                    },
+                    onChanged: catalog.search,
                   ),
                 ),
                 SizedBox(
@@ -271,26 +183,19 @@ class _CatalogScreenState extends State<CatalogScreen> {
                     scrollDirection: Axis.horizontal,
                     padding: const EdgeInsets.symmetric(horizontal: 16),
                     children: [
-                      for (final c in ['', ...categories])
+                      for (final c in ['', ...catalog.categories])
                         CategoryCard(
                           slug: c,
                           selected: category == c,
                           onTap: () {
-                            debounce?.cancel();
                             search.clear();
-                            query = '';
-                            category = c;
-                            load();
+                            catalog.selectCategory(c);
                           },
                         ),
                     ],
                   ),
                 ),
-                if (offline)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 16),
-                    child: Text('Sin conexión · mostrando caché'),
-                  ),
+                if (catalog.offline) const _OfflineBanner(),
                 if (stamp.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -299,12 +204,10 @@ class _CatalogScreenState extends State<CatalogScreen> {
                       style: theme.textTheme.labelSmall,
                     ),
                   ),
-                if (loading) const LinearProgressIndicator(),
+                if (catalog.loading) const LinearProgressIndicator(),
                 Expanded(
                   child: RefreshIndicator(
-                    onRefresh: () async {
-                      await Future.wait([load(), loadCategories()]);
-                    },
+                    onRefresh: catalog.refresh,
                     child: CustomScrollView(
                       physics: const AlwaysScrollableScrollPhysics(),
                       slivers: [
@@ -409,25 +312,25 @@ class _CatalogScreenState extends State<CatalogScreen> {
                                       ),
                                     ),
                                     Text(
-                                      '$total productos',
+                                      '${catalog.total} productos',
                                       style: theme.textTheme.labelSmall,
                                     ),
                                   ],
                                 ),
-                                if (failed)
+                                if (catalog.failed)
                                   TextButton(
-                                    onPressed: () => load(),
+                                    onPressed: () => catalog.load(),
                                     child: const Text(
                                       'Error de conexión. Reintentar',
                                     ),
                                   ),
-                                if (!loading && !failed && items.isEmpty)
+                                if (!catalog.loading &&
+                                    !catalog.failed &&
+                                    items.isEmpty)
                                   TextButton(
                                     onPressed: () {
                                       search.clear();
-                                      query = '';
-                                      category = '';
-                                      load();
+                                      catalog.selectCategory('');
                                     },
                                     child: const Text(
                                       'Sin productos · Limpiar filtros',
@@ -456,10 +359,10 @@ class _CatalogScreenState extends State<CatalogScreen> {
                                 ),
                           ),
                         ),
-                        if (more && !loading)
+                        if (catalog.more && !catalog.loading)
                           SliverToBoxAdapter(
                             child: TextButton(
-                              onPressed: () => load(append: true),
+                              onPressed: () => catalog.load(append: true),
                               child: const Text('Cargar más'),
                             ),
                           ),
@@ -471,16 +374,67 @@ class _CatalogScreenState extends State<CatalogScreen> {
             ),
           ),
           CartScreen(
-            cart: cart,
-            add: (p) => setState(() => cart.add(p)),
-            remove: (p) => setState(() => cart.remove(p)),
+            cart: catalog.cart,
+            add: catalog.addToCart,
+            remove: catalog.removeFromCart,
           ),
         ],
       ),
       bottomNavigationBar: MarketBottomNavigation(
         selectedIndex: tab,
-        cartCount: cart.length,
+        cartCount: catalog.cart.length,
         onSelected: (i) => setState(() => tab = i),
+      ),
+    );
+  }
+}
+
+class _OfflineBanner extends StatelessWidget {
+  const _OfflineBanner();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerLow,
+        border: Border.all(color: colors.outlineVariant),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.wifi_off_rounded,
+            size: 18,
+            color: colors.onSurfaceVariant,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Sin conexión a Internet',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: colors.onSurface,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Mostrando productos guardados',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
